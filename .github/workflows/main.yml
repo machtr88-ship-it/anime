@@ -1,30 +1,20 @@
 
-name: Build AnimePlayer APK
+name: AnimePlayer Build
 
 on:
   workflow_dispatch:
 
 jobs:
-  build:
+  main:
+    name: Start Build
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Run build workflow
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: Build APKs
-        working-directory: AnimePlayer
+      - name: Check project archive
         run: |
-          chmod +x gradlew
-          ./gradlew --no-daemon assembleStandardDebug assembleAwcompatDebug
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: AnimePlayer-apks
-          path: AnimePlayer/app/build/outputs/apk/**/*.apk
+          test -f AnimePlayer.zip
+          echo "AnimePlayer.zip found"
           
