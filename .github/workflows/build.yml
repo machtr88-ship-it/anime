@@ -1,4 +1,9 @@
-
+- name: Inspect extracted files
+  run: |
+    echo "Extracted folders:"
+    find extracted -maxdepth 4 -type f -name gradlew
+    echo "Root contents:"
+    ls -la extracted
 name: Build AnimePlayer APK
 
 on:
