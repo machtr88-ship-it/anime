@@ -1,20 +1,61 @@
-
 name: AnimePlayer Build
 
+# Unzips AnimePlayer.zip (in the repo root) and builds both APKs. Starts by itself when the zip changes,
+# or by hand: Actions > AnimePlayer Build > Run workflow. APKs: bottom of the finished run (Artifacts).
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths: [ 'AnimePlayer.zip', '.github/workflows/main.yml' ]
 
 jobs:
   main:
-    name: Start Build
+    name: Build APKs
     runs-on: ubuntu-latest
-
     steps:
-      - name: Run build workflow
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Check project archive
+      - name: Unzip project
         run: |
           test -f AnimePlayer.zip
-          echo "AnimePlayer.zip found"
-          
+          mkdir -p src
+          unzip -q AnimePlayer.zip -d src
+          ls src
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Same debug key as the app on the phone => installs as an UPDATE. Secret DEBUG_KEYSTORE_B64 = base64 of debug.keystore.
+      - name: Restore debug keystore
+        env:
+          KS: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$KS" ]; then echo "$KS" | base64 -d > ~/.android/debug.keystore; echo "using your keystore"; else echo "no keystore secret: a new debug key will be used"; fi
+
+      - name: Build
+        working-directory: src
+        run: |
+          chmod +x gradlew
+          # Maven Central sometimes answers "429 Too Many Requests": wait and try again (downloaded files are kept between tries)
+          for i in 1 2 3 4 5; do
+            if ./gradlew --no-daemon --max-workers=2 assembleStandardDebug assembleAwcompatDebug 2>&1 | tee -a ../build.log; then ok=1; break; fi
+            echo "=== try $i failed, waiting before retry ==="; sleep $((i * 45))
+          done
+          test "${ok:-0}" = 1
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnimePlayer-apks
+          path: src/app/build/outputs/apk/**/*.apk
