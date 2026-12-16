@@ -1,0 +1,133 @@
+name: Deep Audit
+
+# Manual run: Actions > "Deep Audit" > Run workflow. Needs AnimePlayer.zip in the repo root (same as the build).
+# Runs several different kinds of checks and prints a short summary of each at the end of the log.
+on:
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+
+      - name: Unzip project
+        run: |
+          mkdir -p src && unzip -q -o AnimePlayer.zip -d src
+          [ -f src/gradlew ] || { d=$(dirname "$(find src -maxdepth 3 -name gradlew | head -1)"); mv "$d"/* "$d"/.[!.]* src/ 2>/dev/null || true; }
+          ls src | head
+
+      # 1) Kotlin compiler warnings (real semantic compile with all libraries): deprecated APIs, unused, unsafe casts, always-null...
+      - name: 1 - Compiler warnings
+        working-directory: src
+        continue-on-error: true
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --max-workers=2 compileStandardDebugKotlin --rerun-tasks 2>&1 | tee ../compile.log || true
+          grep -E "^w: " ../compile.log | sed -E 's#^w: file:///.*/app/src/#w: #' | sort | uniq > ../warnings.txt || true
+
+      # 2) Android Lint: manifest, permissions, API-level crashes (NewApi), leaks, performance, accessibility, security
+      - name: 2 - Android Lint
+        working-directory: src
+        continue-on-error: true
+        run: |
+          ./gradlew --no-daemon --max-workers=2 lintStandardDebug -x test 2>&1 | tail -30 || true
+          find . -name "lint-results-*.xml" -path "*build*" | head -3
+
+      # 3) detekt: code smells, complexity, potential bugs (empty catch, unsafe calls, exceptions swallowed...)
+      - name: 3 - detekt
+        continue-on-error: true
+        run: |
+          curl -sL -o detekt.jar https://github.com/detekt/detekt/releases/download/v1.23.7/detekt-cli-1.23.7-all.jar
+          java -jar detekt.jar --input src/app/src --build-upon-default-config --report txt:detekt.txt --report sarif:detekt.sarif || true
+
+      # 4) Semgrep: pattern rules for Kotlin/Android security and bugs
+      - name: 4 - Semgrep
+        continue-on-error: true
+        run: |
+          pip install -q semgrep
+          semgrep --config p/kotlin --config p/android --config p/secrets --metrics=off --quiet --json -o semgrep.json src/app/src || true
+
+      # 5) Other languages in the project: workflow YAML, shell, XML, JSON, Gradle
+      - name: 5 - actionlint, xmllint, secrets grep
+        continue-on-error: true
+        run: |
+          bash <(curl -s https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) >/dev/null 2>&1 || true
+          ./actionlint -color=false .github/workflows/*.yml src/.github/workflows/*.yml > actionlint.txt 2>&1 || true
+          sudo apt-get install -y -qq libxml2-utils >/dev/null 2>&1 || true
+          find src -name "*.xml" -not -path "*/build/*" -exec xmllint --noout {} \; > xmllint.txt 2>&1 || true
+          grep -rnE "AIza[0-9A-Za-z_-]{30,}|sk-[A-Za-z0-9]{30,}|ghp_[A-Za-z0-9]{30,}|nvapi-[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{30,}" src/app/src > secrets.txt 2>&1 || true
+
+      # 6) Project-specific checks written for this app
+      - name: 6 - App-specific checks
+        continue-on-error: true
+        run: |
+          python3 - <<'PY' > appcheck.txt
+          import re,glob,os,collections
+          kt=glob.glob('src/app/src/**/*.kt',recursive=True)
+          S={f:open(f,encoding='utf8').read() for f in kt}
+          print("Largest functions/files (bug-prone):")
+          for f,s in sorted(S.items(),key=lambda x:-len(x[1]))[:6]: print("  ",os.path.basename(f),s.count('\n'),"lines")
+          print("SharedPreferences used on main thread suspicion (getSharedPreferences in onDraw/onCreate loops):")
+          n=0
+          for f,s in S.items():
+              for m in re.finditer(r'override fun onDraw\(.*?\n    }\n',s,re.S):
+                  if 'getSharedPreferences' in m.group(0) or 'Store.' in m.group(0): n+=1; print("  ",os.path.basename(f),"onDraw reads Store")
+          print("  total",n)
+          print("Duplicate string keys across Pref():")
+          keys=collections.Counter(re.findall(r'Pref\("([^"]+)"',"\n".join(S.values())))
+          print("  ",[k for k,v in keys.items() if v>1] or "none")
+          PY
+
+      - name: Summary of everything
+        if: always()
+        run: |
+          {
+          echo "=============== 1) COMPILER WARNINGS ($(wc -l < warnings.txt 2>/dev/null || echo 0)) ==============="; head -60 warnings.txt 2>/dev/null
+          echo; echo "=============== 2) ANDROID LINT ==============="
+          python3 - <<'PY'
+          import glob,collections,xml.etree.ElementTree as ET
+          fs=glob.glob('src/**/lint-results-*.xml',recursive=True)
+          if not fs: print("no lint report")
+          for f in fs[:1]:
+              r=ET.parse(f).getroot(); c=collections.Counter(); ex={}
+              for i in r.iter('issue'):
+                  k=(i.get('severity'),i.get('id')); c[k]+=1
+                  loc=i.find('location'); ex.setdefault(k,(i.get('message')[:110], (loc.get('file','').split('/app/src/')[-1]+':'+loc.get('line','?')) if loc is not None else ''))
+              order={'Fatal':0,'Error':1,'Warning':2,'Informational':3}
+              for (sev,id_),n in sorted(c.items(),key=lambda x:(order.get(x[0][0],9),-x[1]))[:45]: print(f"{sev:8} {id_:28} x{n}  {ex[(sev,id_)][1]}  {ex[(sev,id_)][0]}")
+          PY
+          echo; echo "=============== 3) DETEKT (top) ==============="; head -50 detekt.txt 2>/dev/null
+          echo; echo "=============== 4) SEMGREP ==============="
+          python3 - <<'PY'
+          import json
+          try:
+              d=json.load(open('semgrep.json'))
+              for r in d.get('results',[])[:40]: print(r['check_id'].split('.')[-1], r['path'].split('/app/src/')[-1]+':'+str(r['start']['line']), r['extra']['message'][:100].replace('\n',' '))
+              print('total',len(d.get('results',[])))
+          except Exception as e: print('no semgrep report',e)
+          PY
+          echo; echo "=============== 5) OTHER LANGUAGES ==============="; echo "--- actionlint"; head -20 actionlint.txt 2>/dev/null; echo "--- xmllint"; head -20 xmllint.txt 2>/dev/null; echo "--- secrets in code"; head -5 secrets.txt 2>/dev/null
+          echo; echo "=============== 6) APP CHECKS ==============="; cat appcheck.txt 2>/dev/null
+          } | tee summary.txt >> "$GITHUB_STEP_SUMMARY"
+          cat summary.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: audit-reports
+          path: |
+            summary.txt
+            warnings.txt
+            detekt.txt
+            semgrep.json
+            actionlint.txt
+            xmllint.txt
+            appcheck.txt
+            src/**/lint-results-*.xml
+            src/**/lint-results-*.html
