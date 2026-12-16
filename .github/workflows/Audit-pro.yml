@@ -52,13 +52,15 @@ jobs:
           profile: pixel_4
           ram-size: 2048M
           heap-size: 256M
-          disable-animations: true
+          disable-animations: false
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: bash .github/audit-runtime.sh ${{ matrix.flavor }}
+          script: |
+            bash .github/audit-runtime.sh ${{ matrix.flavor }}
+            bash .github/audit-ui.sh ${{ matrix.flavor }}
       - name: Runtime summary
         if: always()
         run: |
-          { echo "## Runtime (${{ matrix.flavor }})"; echo '```'; cat runtime-summary.txt 2>/dev/null || echo "no summary (emulator did not start?)"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "## Runtime (${{ matrix.flavor }})"; echo '```'; cat runtime-summary.txt 2>/dev/null || echo "no summary (emulator did not start?)"; echo '```'; echo "## Screens / graphics / transitions (${{ matrix.flavor }})"; echo '```'; cat ui-summary.txt 2>/dev/null || echo none; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           cat runtime-summary.txt 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
@@ -67,7 +69,10 @@ jobs:
           path: |
             logcat-*.txt
             runtime-summary.txt
+            ui-summary.txt
             screen-*.png
+            sheet-*.png
+            shots/*.png
 
   lint:
     runs-on: ubuntu-latest
